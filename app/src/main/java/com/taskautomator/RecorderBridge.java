@@ -239,12 +239,15 @@ public class RecorderBridge {
             "  }" +
             "  return null;" +
             "}" +
-            "window.__TA_do=function(s){" +
-            "  var tries=0;" +
-            "  function done(ok){ try{ AndroidBridge.stepDone(ok); }catch(e){} }" +
+            "window.__TA_do=function(s,fast){" +
+            "  var tries=0, MAX=fast?600:30, GAP=fast?150:300;" +
+            "  var id=(window.__TA_run=(window.__TA_run||0)+1);" +
+            "  function done(ok){ if(window.__TA_run!==id) return; try{ AndroidBridge.stepDone(ok); }catch(e){} }" +
             "  (function attempt(){" +
-            "    var el=find(s, tries>=29);" +
-            "    if(!el){ if(++tries<30){ setTimeout(attempt,300); } else { done(false); } return; }" +
+            "    if(window.__TA_run!==id) return;" +
+            "    var el=find(s, tries>=MAX-1);" +
+            "    if(!el){ if(++tries<MAX){ setTimeout(attempt,GAP); } else { done(false); } return; }" +
+            "    if(fast && s.type==='click' && typeof window.pageLoadedAt==='number' && Date.now()-window.pageLoadedAt<900){ setTimeout(attempt,100); return; }" +
             "    try{" +
             "      if(el.scrollIntoView) el.scrollIntoView({block:'center'});" +
             "      if(s.type==='click'){" +
@@ -257,7 +260,7 @@ public class RecorderBridge {
             "              AndroidBridge.tapAt(cx/window.innerWidth, cy/window.innerHeight);" +
             "            } else { fire(el,'mousedown'); fire(el,'mouseup'); el.click(); done(true); }" +
             "          }catch(e2){ try{ el.click(); }catch(e3){} done(true); }" +
-            "        },400);" +
+            "        },fast?150:400);" +
             "        return;" +
             "      }" +
             "      else if(s.type==='type'){" +
