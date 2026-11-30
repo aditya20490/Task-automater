@@ -74,6 +74,8 @@ public class BrowserActivity extends AppCompatActivity {
     private int replayIndex = 0;
     private int replayToken = 0;
     private int waitedMs = 0;
+    private JSONObject pendingStep = null;   // the step that is running right now (re-run if the page changes under it)
+    private boolean fastRun = false;         // Music Finder download: act the moment things appear
     private int failedSteps = 0;
 
     // file chooser ("Browse file" / <input type=file>)
@@ -107,6 +109,8 @@ public class BrowserActivity extends AppCompatActivity {
             return;
         }
 
+        fastRun = !recordMode && "music-finder-run".equals(project.id);
+
         titleText    = findViewById(R.id.titleText);
         modeBadge    = findViewById(R.id.modeBadge);
         statusText   = findViewById(R.id.statusText);
@@ -136,11 +140,13 @@ public class BrowserActivity extends AppCompatActivity {
         });
         bridge.setStepListener(ok -> {
             if (!replaying) return;
+            pendingStep = null;
             if (!ok) failedSteps++;
             long wait = 600;
             JSONObject next = project.steps.optJSONObject(replayIndex);
             if (next != null && "file".equals(next.optString("type"))) wait = 600;   // file step = time spent in the picker
             else if (next != null) wait = Math.max(600, Math.min(next.optLong("wait", 600), 30000));
+            if (fastRun) wait = 100;   // no fixed waiting: the next step waits for its own button to appear
             scheduleNext(wait);
         });
 
@@ -210,6 +216,8 @@ public class BrowserActivity extends AppCompatActivity {
             public void onPageFinished(WebView view, String url) {
                 pageLoading = false;
                 if (bridge != null) bridge.injectScript();   // steps are kept in Java, nothing is lost
+                // the page changed while a step was still looking for its button: look again on the new page
+                if (replaying && pendingStep != null) runStepNow(pendingStep);
             }
 
             @Override
@@ -470,7 +478,7 @@ public class BrowserActivity extends AppCompatActivity {
         }
 
         // wait while a page is still loading (max ~15 s)
-        if (pageLoading && waitedMs < 15000) {
+        if (pageLoading && waitedMs < (fastRun ? 60000 : 15000)) {
             waitedMs += 300;
             handler.postDelayed(() -> runNext(token), 300);
             return;
@@ -484,20 +492,28 @@ public class BrowserActivity extends AppCompatActivity {
         if (step == null) { scheduleNext(300); return; }
         if ("file".equals(step.optString("type"))) { scheduleNext(300); return; }   // handled by the file chooser
 
-        bridge.injectScript();
-        webView.evaluateJavascript("window.__TA_do && window.__TA_do(" + step.toString() + ")", null);
+        pendingStep = step;
+        runStepNow(step);
 
-        // watchdog: if the page navigated away and the step never reported back, move on
+        // watchdog: only if the step never found its button/field for a very long time, move on
         handler.postDelayed(() -> {
             if (replaying && token == replayToken) {
+                pendingStep = null;
                 failedSteps++;
                 scheduleNext(300);
             }
-        }, 20000);
+        }, fastRun ? 100000 : 20000);
+    }
+
+    /** Hands one step to the page. It keeps looking and acts the moment its button/field is on the screen. */
+    private void runStepNow(JSONObject step) {
+        bridge.injectScript();
+        webView.evaluateJavascript("window.__TA_do && window.__TA_do(" + step.toString() + "," + fastRun + ")", null);
     }
 
     private void stopReplay(String msg) {
         replaying = false;
+        pendingStep = null;
         replayToken++;
         statusText.setText(msg);
         secondaryBtn.setText("Close");
