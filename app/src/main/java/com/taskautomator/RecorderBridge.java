@@ -29,6 +29,7 @@ public class RecorderBridge {
     private volatile long lastTime = 0;
     private volatile StepListener stepListener;
     private volatile Runnable recordListener;
+    private volatile boolean stepActed = false;
 
     public RecorderBridge(WebView webView) {
         this.webView = webView;
@@ -66,6 +67,13 @@ public class RecorderBridge {
             notifyRecorded();
         } catch (JSONException ignored) { }
     }
+
+    /** The page calls this the moment a step really clicks/types, so the step is never repeated. */
+    @JavascriptInterface
+    public void stepActing() { stepActed = true; }
+
+    public boolean hasStepActed() { return stepActed; }
+    public void resetStepActed() { stepActed = false; }
 
     @JavascriptInterface
     public void stepDone(final boolean ok) {
@@ -223,47 +231,66 @@ public class RecorderBridge {
             "document.addEventListener('keydown',function(e){" +
             "  if(e.key==='Enter' && e.target && e.target.tagName==='INPUT') send({type:'key',key:'Enter',selector:sel(e.target)});" +
             "},true);" +
-            // ---------- replaying ----------
-            "function fire(el,n){ try{ el.dispatchEvent(new MouseEvent(n,{bubbles:true,cancelable:true,view:window})); }catch(e){} }" +
-            "function find(s,last){" +
+            // ---------- replaying: slow and simple ----------
+            // Look for the button -> wait until it is really visible -> wait until it stops moving
+            // -> scroll it to the middle -> wait -> tap it once. No shortcuts, no screen-position guessing.
+            "function find(s){" +
             "  var el=null; try{ el=document.querySelector(s.selector); }catch(e){}" +
             "  if(el) return el;" +
             "  if(s.text && s.tag){" +
             "    var list=document.getElementsByTagName(s.tag);" +
             "    for(var i=0;i<list.length;i++){ if(txt(list[i])===s.text) return list[i]; }" +
             "  }" +
-            "  if(last && s.type==='click' && typeof s.xr==='number'){" +
-            "    window.scrollTo(0,s.sy||0);" +
-            "    var e2=document.elementFromPoint(s.xr*window.innerWidth,s.yr*window.innerHeight);" +
-            "    if(e2) return (e2.closest&&e2.closest(INTERACTIVE))||e2;" +
-            "  }" +
             "  return null;" +
             "}" +
-            "window.__TA_do=function(s,fast){" +
-            "  var tries=0, MAX=fast?600:30, GAP=fast?150:300;" +
+            "function ready(el){" +
+            "  try{" +
+            "    if(el.disabled || el.getAttribute('aria-disabled')==='true') return false;" +
+            "    var cs=window.getComputedStyle(el);" +
+            "    if(cs.display==='none' || cs.visibility==='hidden') return false;" +
+            "    var r=el.getBoundingClientRect();" +
+            "    return r.width>2 && r.height>2;" +
+            "  }catch(e){ return false; }" +
+            "}" +
+            "function acting(){ try{ AndroidBridge.stepActing(); }catch(e){} }" +
+            "window.__TA_do=function(s){" +
+            "  var tries=0, MAX=80, GAP=500;" +                       // keeps looking for up to ~40 seconds
             "  var id=(window.__TA_run=(window.__TA_run||0)+1);" +
             "  function done(ok){ if(window.__TA_run!==id) return; try{ AndroidBridge.stepDone(ok); }catch(e){} }" +
-            "  (function attempt(){" +
+            "  function retry(){ if(++tries<MAX){ setTimeout(attempt,GAP); } else { done(false); } }" +
+            "  function same(a,b){ return Math.abs(a.left-b.left)<=2 && Math.abs(a.top-b.top)<=2 && Math.abs(a.width-b.width)<=2 && Math.abs(a.height-b.height)<=2; }" +
+            "  function attempt(){" +
             "    if(window.__TA_run!==id) return;" +
-            "    var el=find(s, tries>=MAX-1);" +
-            "    if(!el){ if(++tries<MAX){ setTimeout(attempt,GAP); } else { done(false); } return; }" +
-            "    if(fast && s.type==='click' && typeof window.pageLoadedAt==='number' && Date.now()-window.pageLoadedAt<900){ setTimeout(attempt,100); return; }" +
+            "    var el=find(s);" +
+            "    if(!el || !ready(el)){ retry(); return; }" +          // not there yet, or there but hidden/disabled
+            "    var r1=el.getBoundingClientRect();" +
+            "    setTimeout(function(){" +                              // still sliding / fading in? then wait more
+            "      if(window.__TA_run!==id) return;" +
+            "      if(!ready(el) || !same(r1,el.getBoundingClientRect())){ retry(); return; }" +
+            "      act(el);" +
+            "    },800);" +
+            "  }" +
+            "  function act(el){" +
             "    try{" +
-            "      if(el.scrollIntoView) el.scrollIntoView({block:'center'});" +
             "      if(s.type==='click'){" +
+            "        if(el.scrollIntoView) el.scrollIntoView({block:'center'});" +
             "        setTimeout(function(){" +
+            "          if(window.__TA_run!==id) return;" +
             "          try{" +
+            "            if(!ready(el)){ retry(); return; }" +
             "            var r=el.getBoundingClientRect();" +
             "            var cx=r.left+r.width/2, cy=r.top+r.height/2;" +
             "            var hit=(cx>=0&&cy>=0&&cx<=window.innerWidth&&cy<=window.innerHeight)?document.elementFromPoint(cx,cy):null;" +
             "            if(hit && (hit===el||el.contains(hit)) && window.AndroidBridge && AndroidBridge.tapAt){" +
-            "              AndroidBridge.tapAt(cx/window.innerWidth, cy/window.innerHeight);" +
-            "            } else { fire(el,'mousedown'); fire(el,'mouseup'); el.click(); done(true); }" +
-            "          }catch(e2){ try{ el.click(); }catch(e3){} done(true); }" +
-            "        },fast?150:400);" +
+            "              acting(); AndroidBridge.tapAt(cx/window.innerWidth, cy/window.innerHeight);" +   // one real finger tap
+            "            } else if(tries<MAX-1){ retry();" +             // something is covering it: wait and try again
+            "            } else { acting(); el.click(); done(true); }" + // last chance only
+            "          }catch(e2){ acting(); try{ el.click(); }catch(e3){} done(true); }" +
+            "        },1000);" +
             "        return;" +
             "      }" +
-            "      else if(s.type==='type'){" +
+            "      acting();" +
+            "      if(s.type==='type'){" +
             "        el.focus();" +
             "        var proto=(el.tagName==='TEXTAREA')?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" +
             "        Object.getOwnPropertyDescriptor(proto,'value').set.call(el,s.value);" +
@@ -280,7 +307,8 @@ public class RecorderBridge {
             "      }" +
             "    }catch(err){ done(false); return; }" +
             "    done(true);" +
-            "  })();" +
+            "  }" +
+            "  attempt();" +
             "};" +
             "})();";
         webView.evaluateJavascript(js, null);
