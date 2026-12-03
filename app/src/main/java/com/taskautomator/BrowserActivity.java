@@ -75,8 +75,8 @@ public class BrowserActivity extends AppCompatActivity {
     private int replayToken = 0;
     private int waitedMs = 0;
     private JSONObject pendingStep = null;   // the step that is running right now (re-run if the page changes under it)
-    private boolean fastRun = false;         // Music Finder download: act the moment things appear
     private int failedSteps = 0;
+    private static final long STEP_GAP_MS = 4000;   // minimum pause between steps
 
     // file chooser ("Browse file" / <input type=file>)
     private ValueCallback<Uri[]> filePathCallback;
@@ -109,8 +109,6 @@ public class BrowserActivity extends AppCompatActivity {
             return;
         }
 
-        fastRun = !recordMode && "music-finder-run".equals(project.id);
-
         titleText    = findViewById(R.id.titleText);
         modeBadge    = findViewById(R.id.modeBadge);
         statusText   = findViewById(R.id.statusText);
@@ -142,11 +140,12 @@ public class BrowserActivity extends AppCompatActivity {
             if (!replaying) return;
             pendingStep = null;
             if (!ok) failedSteps++;
-            long wait = 600;
+            // slow and calm: always give the page at least 4 seconds to settle after a step
+            long wait = STEP_GAP_MS;
             JSONObject next = project.steps.optJSONObject(replayIndex);
-            if (next != null && "file".equals(next.optString("type"))) wait = 600;   // file step = time spent in the picker
-            else if (next != null) wait = Math.max(600, Math.min(next.optLong("wait", 600), 30000));
-            if (fastRun) wait = 100;   // no fixed waiting: the next step waits for its own button to appear
+            if (next != null && !"file".equals(next.optString("type"))) {
+                wait = Math.max(STEP_GAP_MS, Math.min(next.optLong("wait", STEP_GAP_MS), 30000));
+            }
             scheduleNext(wait);
         });
 
@@ -217,7 +216,7 @@ public class BrowserActivity extends AppCompatActivity {
                 pageLoading = false;
                 if (bridge != null) bridge.injectScript();   // steps are kept in Java, nothing is lost
                 // the page changed while a step was still looking for its button: look again on the new page
-                if (replaying && pendingStep != null) runStepNow(pendingStep);
+                if (replaying && pendingStep != null && !bridge.hasStepActed()) runStepNow(pendingStep);
             }
 
             @Override
@@ -454,7 +453,7 @@ public class BrowserActivity extends AppCompatActivity {
         waitedMs = 0;
         usedFileSteps.clear();
         statusText.setText("Starting…");
-        scheduleNext(1000);
+        scheduleNext(3000);
     }
 
     private void scheduleNext(long delay) {
@@ -478,7 +477,7 @@ public class BrowserActivity extends AppCompatActivity {
         }
 
         // wait while a page is still loading (max ~15 s)
-        if (pageLoading && waitedMs < (fastRun ? 60000 : 15000)) {
+        if (pageLoading && waitedMs < 30000) {
             waitedMs += 300;
             handler.postDelayed(() -> runNext(token), 300);
             return;
@@ -493,6 +492,7 @@ public class BrowserActivity extends AppCompatActivity {
         if ("file".equals(step.optString("type"))) { scheduleNext(300); return; }   // handled by the file chooser
 
         pendingStep = step;
+        bridge.resetStepActed();
         runStepNow(step);
 
         // watchdog: only if the step never found its button/field for a very long time, move on
@@ -502,13 +502,13 @@ public class BrowserActivity extends AppCompatActivity {
                 failedSteps++;
                 scheduleNext(300);
             }
-        }, fastRun ? 100000 : 20000);
+        }, 60000);
     }
 
     /** Hands one step to the page. It keeps looking and acts the moment its button/field is on the screen. */
     private void runStepNow(JSONObject step) {
         bridge.injectScript();
-        webView.evaluateJavascript("window.__TA_do && window.__TA_do(" + step.toString() + "," + fastRun + ")", null);
+        webView.evaluateJavascript("window.__TA_do && window.__TA_do(" + step.toString() + ")", null);
     }
 
     private void stopReplay(String msg) {
